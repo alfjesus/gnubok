@@ -3,8 +3,7 @@
   "regions": ["arn1"],
   "git": {
     "deploymentEnabled": {
-      "gh-readonly-queue/**": false,
-      "main": false
+      "gh-readonly-queue/**": false
     }
   },
   "crons": [
