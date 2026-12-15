@@ -1,0 +1,203 @@
+name: Backup dry run
+
+# Proves that production can be backed up and restored before any off-site
+# storage is set up. Manual only. Nothing leaves the job: the dump, the restored
+# copy and the downloaded documents live on the runner and vanish with it.
+#
+# This repository is public, so the log is public too. The steps print only
+# sizes, counts of tables and files, and yes/no results. They never print row
+# data, never print restore errors that could quote a row, and never upload an
+# artifact.
+#
+# What it checks:
+#   1. pg_dump works against production through the session pooler.
+#   2. The dump is a readable archive.
+#   3. It restores into a throwaway Postgres 17 with the Supabase roles created.
+#   4. Every table in `public` has the same number of rows as production.
+#   5. The Storage buckets `documents` and `sie-files` download completely.
+#
+# Secrets on the `production` environment (the migrations workflow's):
+# SUPABASE_ACCESS_TOKEN, SUPABASE_DB_PASSWORD.
+#
+# Run: gh workflow run backup-dry-run.yml -R alfjesus/gnubok
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-backup-dry-run
+  cancel-in-progress: false
+
+jobs:
+  dry-run:
+    name: Dump, restore and compare
+    if: github.event.repository.private || vars.APPLY_PRODUCTION_MIGRATIONS == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment: production
+    env:
+      SUPABASE_PROJECT_REF: ajchkimbqszipdtsdvur
+      SUPABASE_CLI: supabase@2.119.0
+      PGBIN: /usr/lib/postgresql/17/bin
+    steps:
+      - name: Require the environment secrets
+        env:
+          HAS_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN != '' }}
+          HAS_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD != '' }}
+        run: |
+          set -euo pipefail
+          test "$HAS_ACCESS_TOKEN" = "true" || { echo "::error::SUPABASE_ACCESS_TOKEN is not set"; exit 1; }
+          test "$HAS_DB_PASSWORD" = "true" || { echo "::error::SUPABASE_DB_PASSWORD is not set"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 20
+          package-manager-cache: false
+
+      - name: Install a pg_dump that matches the server (Postgres 17)
+        run: |
+          set -euo pipefail
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-client-17
+          "$PGBIN/pg_dump" --version
+
+      - name: Resolve the session pooler address
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          curl -fsS -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN" \
+            "https://api.supabase.com/v1/projects/$SUPABASE_PROJECT_REF/config/database/pooler" > "$RUNNER_TEMP/pooler.json"
+          unset SUPABASE_ACCESS_TOKEN
+          # shellcheck disable=SC2016
+          node -e '
+            const fs = require("fs");
+            const [poolerPath, urlPath] = process.argv.slice(1);
+            const list = [].concat(JSON.parse(fs.readFileSync(poolerPath, "utf8")));
+            const p = list.find((x) => x.database_type === "PRIMARY") || list[0];
+            if (!p || !p.db_host || !p.db_user) { console.error("No pooler config for the primary database"); process.exit(1) }
+            const pw = encodeURIComponent(process.env.SUPABASE_DB_PASSWORD);
+            const url = `postgresql://${p.db_user}:${pw}@${p.db_host}:5432/${p.db_name || "postgres"}?sslmode=require`;
+            console.log("::add-mask::" + pw);
+            console.log("::add-mask::" + url);
+            fs.writeFileSync(urlPath, url, { mode: 0o600 });
+          ' "$RUNNER_TEMP/pooler.json" "$RUNNER_TEMP/db-url"
+          rm -f "$RUNNER_TEMP/pooler.json"
+          echo "Pooler address resolved."
+
+      - name: 1. Dump the database
+        run: |
+          set -euo pipefail
+          umask 077
+          SRC="$(cat "$RUNNER_TEMP/db-url")"
+          # Errors from pg_dump name objects, not rows; keep them out of the log
+          # anyway and print only the exit status.
+          if "$PGBIN/pg_dump" --format=custom --no-owner --file "$RUNNER_TEMP/prod.dump" "$SRC" 2> "$RUNNER_TEMP/dump.err"; then
+            echo "pg_dump: ok, $(stat -c %s "$RUNNER_TEMP/prod.dump") bytes"
+          else
+            echo "::error::pg_dump failed. First lines of its error (object names only):"
+            grep -v -i -E 'context|detail|line [0-9]+' "$RUNNER_TEMP/dump.err" | head -5 | cut -c1-200
+            exit 1
+          fi
+
+      - name: 2. Check the archive is readable
+        run: |
+          set -euo pipefail
+          n=$("$PGBIN/pg_restore" --list "$RUNNER_TEMP/prod.dump" | grep -c -v '^;')
+          echo "pg_restore --list: ok, $n entries"
+
+      - name: 3. Restore into a throwaway Postgres 17
+        run: |
+          set -euo pipefail
+          docker run -d --name restore-target -e POSTGRES_PASSWORD=throwaway -p 5433:5432 pgvector/pgvector:pg17 > /dev/null
+          for i in $(seq 1 30); do
+            "$PGBIN/pg_isready" -h 127.0.0.1 -p 5433 -U postgres > /dev/null 2>&1 && break
+            sleep 2
+          done
+          export PGPASSWORD=throwaway
+          T="postgresql://postgres@127.0.0.1:5433/postgres"
+          # The roles the dump's GRANTs and policies refer to.
+          "$PGBIN/psql" -q -v ON_ERROR_STOP=1 "$T" <<'SQL'
+          create role anon nologin;
+          create role authenticated nologin;
+          create role service_role nologin bypassrls;
+          create role authenticator noinherit login;
+          create role supabase_admin login;
+          create role supabase_auth_admin nologin;
+          create role supabase_storage_admin nologin;
+          create schema if not exists extensions;
+          SQL
+          # Errors are expected on a plain Postgres (extensions such as pg_cron,
+          # Supabase-owned schemas). They are classified and counted, never
+          # printed raw: a COPY failure quotes the row it choked on.
+          set +e
+          "$PGBIN/pg_restore" --no-owner --dbname "$T" "$RUNNER_TEMP/prod.dump" 2> "$RUNNER_TEMP/restore.err"
+          status=$?
+          set -e
+          echo "pg_restore exit status: $status"
+          errors=$(grep -c '^pg_restore: error:' "$RUNNER_TEMP/restore.err" || true)
+          echo "pg_restore error lines: $errors"
+          echo "  already exists:   $(grep '^pg_restore: error:' "$RUNNER_TEMP/restore.err" | grep -c 'already exists' || true)"
+          echo "  does not exist:   $(grep '^pg_restore: error:' "$RUNNER_TEMP/restore.err" | grep -c 'does not exist' || true)"
+          echo "  extension:        $(grep '^pg_restore: error:' "$RUNNER_TEMP/restore.err" | grep -c -i 'extension' || true)"
+          echo "  permission/owner: $(grep '^pg_restore: error:' "$RUNNER_TEMP/restore.err" | grep -c -i -E 'permission|must be|owner' || true)"
+          echo "  COPY/data:        $(grep -c -E 'COPY' "$RUNNER_TEMP/restore.err" || true)"
+          echo "Distinct DDL error shapes (no data lines, cut to 140 chars):"
+          grep '^pg_restore: error:' "$RUNNER_TEMP/restore.err" | grep -v -E 'COPY|CONTEXT|line [0-9]+' \
+            | sed -E 's/"[^"]*"/"..."/g' | cut -c1-140 | sort | uniq -c | sort -rn | head -12
+
+      - name: 4. Compare row counts of every public table
+        run: |
+          set -euo pipefail
+          export PGPASSWORD=throwaway
+          SRC="$(cat "$RUNNER_TEMP/db-url")"
+          T="postgresql://postgres@127.0.0.1:5433/postgres"
+          GEN="select format('select %L || ''|'' || count(*) from public.%I', table_name, table_name) from information_schema.tables where table_schema = 'public' and table_type = 'BASE TABLE' order by table_name"
+          "$PGBIN/psql" -At -c "$GEN" "$SRC" > "$RUNNER_TEMP/count-queries.sql"
+          "$PGBIN/psql" -At -f "$RUNNER_TEMP/count-queries.sql" "$SRC" > "$RUNNER_TEMP/src.counts"
+          "$PGBIN/psql" -At -f "$RUNNER_TEMP/count-queries.sql" "$T" > "$RUNNER_TEMP/tgt.counts" 2> "$RUNNER_TEMP/count.err" || true
+          total=$(wc -l < "$RUNNER_TEMP/src.counts" | tr -d ' ')
+          differ=$(comm -3 <(sort "$RUNNER_TEMP/src.counts") <(sort "$RUNNER_TEMP/tgt.counts") | sed -E 's/^\t?//' | cut -d'|' -f1 | sort -u)
+          nd=$(printf '%s' "$differ" | grep -c . || true)
+          echo "public tables in production: $total"
+          echo "tables whose row count differs after restore: $nd"
+          # Table names only, never counts. A few tables can differ because
+          # production kept writing between the dump and this check.
+          if [ "$nd" -gt 0 ]; then printf '%s\n' "$differ" | head -40; fi
+
+      - name: 5. Download the Storage buckets
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          SRC="$(cat "$RUNNER_TEMP/db-url")"
+          npx -y "$SUPABASE_CLI" link --project-ref "$SUPABASE_PROJECT_REF" --password "$SUPABASE_DB_PASSWORD" > /dev/null
+          for bucket in documents sie-files; do
+            mkdir -p "$RUNNER_TEMP/storage/$bucket"
+            npx -y "$SUPABASE_CLI" storage cp -r "ss:///$bucket" "$RUNNER_TEMP/storage/$bucket" --experimental > /dev/null
+            files=$(find "$RUNNER_TEMP/storage/$bucket" -type f | wc -l | tr -d ' ')
+            bytes=$(find "$RUNNER_TEMP/storage/$bucket" -type f -printf '%s\n' | awk '{s+=$1} END {print s+0}')
+            exp=$("$PGBIN/psql" -At -c "select count(*) || '|' || coalesce(sum((metadata->>'size')::bigint),0) from storage.objects where bucket_id = '$bucket'" "$SRC")
+            expfiles="${exp%%|*}"; expbytes="${exp##*|}"
+            if [ "$files" = "$expfiles" ]; then f=yes; else f=NO; fi
+            if [ "$bytes" = "$expbytes" ]; then b=yes; else b=NO; fi
+            echo "bucket $bucket: file count matches production: $f; total bytes match: $b"
+          done
+
+      - name: Clean up
+        if: always()
+        run: |
+          docker rm -f restore-target > /dev/null 2>&1 || true
+          rm -rf "$RUNNER_TEMP/prod.dump" "$RUNNER_TEMP/storage" "$RUNNER_TEMP/db-url" "$RUNNER_TEMP"/*.counts "$RUNNER_TEMP"/*.err "$RUNNER_TEMP/count-queries.sql"
+          echo "Throwaway data removed."
