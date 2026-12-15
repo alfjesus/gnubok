@@ -13,7 +13,8 @@ name: Backup dry run
 #   1. pg_dump works against production through the session pooler.
 #   2. The dump is a readable archive.
 #   3. It restores into a throwaway Postgres 17 with the Supabase roles created.
-#   4. Every table in `public` has the same number of rows as production.
+#   4. Every table in `public`, `auth` (users, MFA) and `storage` (file metadata)
+#      has the same number of rows as production.
 #   5. The Storage buckets `documents` and `sie-files` download completely.
 #
 # Secrets on the `production` environment (the migrations workflow's):
@@ -159,20 +160,20 @@ jobs:
           grep '^pg_restore: error:' "$RUNNER_TEMP/restore.err" | grep -v -E 'COPY|CONTEXT|line [0-9]+' \
             | cut -c1-140 | sort | uniq -c | sort -rn | head -40
 
-      - name: 4. Compare row counts of every public table
+      - name: 4. Compare row counts of every table in public, auth and storage
         run: |
           set -euo pipefail
           export PGPASSWORD=throwaway
           SRC="$(cat "$RUNNER_TEMP/db-url")"
           T="postgresql://postgres@127.0.0.1:5433/postgres"
-          GEN="select format('select %L || ''|'' || count(*) from public.%I;', table_name, table_name) from information_schema.tables where table_schema = 'public' and table_type = 'BASE TABLE' order by table_name"
+          GEN="select format('select %L || ''|'' || count(*) from %I.%I;', table_schema || '.' || table_name, table_schema, table_name) from information_schema.tables where table_schema in ('public', 'auth', 'storage') and table_type = 'BASE TABLE' order by 1"
           "$PGBIN/psql" -At -c "$GEN" "$SRC" > "$RUNNER_TEMP/count-queries.sql"
           "$PGBIN/psql" -At -f "$RUNNER_TEMP/count-queries.sql" "$SRC" > "$RUNNER_TEMP/src.counts"
           "$PGBIN/psql" -At -f "$RUNNER_TEMP/count-queries.sql" "$T" > "$RUNNER_TEMP/tgt.counts" 2> "$RUNNER_TEMP/count.err" || true
           total=$(wc -l < "$RUNNER_TEMP/src.counts" | tr -d ' ')
           differ=$(comm -3 <(sort "$RUNNER_TEMP/src.counts") <(sort "$RUNNER_TEMP/tgt.counts") | sed -E 's/^\t?//' | cut -d'|' -f1 | sort -u)
           nd=$(printf '%s' "$differ" | grep -c . || true)
-          echo "public tables in production: $total"
+          echo "tables compared (public, auth, storage): $total"
           echo "tables whose row count differs after restore: $nd"
           # Table names only, never counts. A few tables can differ because
           # production kept writing between the dump and this check.
