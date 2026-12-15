@@ -23,10 +23,11 @@ import { performCompanySwitch } from '@/lib/company/switch-client'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import type { GroupMap as GroupMapData, GroupMapEdge, GroupMapNode, GroupMapSource } from '@/lib/commitments/group-map'
 import { CARD_H, CARD_W, layoutGroupMap } from '@/lib/commitments/group-map-layout'
+import { companiesToAdd, groupSmallOwners, mapShareDigits, type OwnersGroup } from '@/lib/commitments/group-map-view'
 import { GroupLinkDialog } from './CommitmentDialogs'
 
 type View = 'map' | 'list'
-type Selection = { kind: 'node'; key: string } | { kind: 'edge'; key: string } | null
+type Selection = { kind: 'node'; key: string } | { kind: 'edge'; key: string } | { kind: 'group'; key: string } | null
 type Rect = { x: number; y: number; w: number; h: number }
 
 const H2_CLASS = 'text-xs font-medium text-muted-foreground'
@@ -34,18 +35,24 @@ const H2_CLASS = 'text-xs font-medium text-muted-foreground'
 const INSPECTOR_W = 340
 const INSPECTOR_ROOM = INSPECTOR_W + 24
 
-/** "25-50 %" or "> 50 %" from a register band; the band itself when it holds no number. */
+/** "25-50 %", "> 50 %" or "100 %" from a register band; the band itself when it holds no number. */
 function bandShort(band: string, t: ReturnType<typeof useTranslations>): string {
   // Only a band written in words ("Mer än 25 procent men högst 50 procent") has its limits in it; a bare code does not.
   if (!/procent|%/i.test(band)) return t('band')
   const nums = band.match(/\d+/g)
   if (nums && nums.length >= 2) return t('band_range', { from: nums[0], to: nums[1] })
-  if (nums && nums.length === 1) return t('band_over', { from: nums[0] })
+  // "100 %" is the whole of it; only "Mer än 25 %" is a floor.
+  if (nums && nums.length === 1) return /mer än|more than|över|over/i.test(band) ? t('band_over', { from: nums[0] }) : t('pct', { value: nums[0] })
   return t('band')
 }
 
 /** What the provider read, said the way the page says it; an unknown kind is just "public". */
 const PUBLIC_LABELS: Record<string, string> = { Minutes: 'label_minutes', AnnualReport: 'label_annual_report', Bolagsverket: 'label_bolagsverket' }
+
+/** The line from a card of grouped owners to the company they own. */
+const groupEdgeKey = (g: Pick<OwnersGroup, 'key' | 'owned'>) => `${g.key}>${g.owned}`
+/** A group outline's colour, opaque: what sits on the outline (its name, a share) covers the line behind it without standing out. */
+const ON_BAND_BG = 'bg-[color-mix(in_srgb,var(--color-secondary)_50%,var(--color-background))]'
 
 /** A line through its bends, with each corner rounded. */
 function roundedPath(segments: ReadonlyArray<readonly [number, number, number, number]>, radius = 8): string {
@@ -275,10 +282,12 @@ function NodeTile({ node }: { node: GroupMapNode }) {
 
 /**
  * The Koncern page: the reader's companies, who owns them and what they own,
- * as a map (owners above what they own) or a list of the links. Public data
- * fills it first, fetched once per tree and kept 30 days; the aktiebok and
- * what a person adds win over it. A share in grey is public data only; a
- * dashed company is not in Accounted. Nothing is posted.
+ * as a map (owners above what they own) or a list of the links. A company's
+ * owners come from its aktiebok when it holds every share, else from public
+ * data, fetched once per tree and kept 30 days; what a person adds always
+ * shows. The map draws a company's largest owners one by one and the rest on
+ * one card (group-map-view.ts); the list shows every owner. A share in grey
+ * is public data only; a dashed company is not in Accounted. Nothing is posted.
  */
 export function GroupMap() {
   const t = useTranslations('group_map')
@@ -298,7 +307,8 @@ export function GroupMap() {
   // A phone opens the list (the map needs room to read); a choice the person makes stays.
   const viewChosen = useRef(false)
 
-  const pct = useMemo(() => new Intl.NumberFormat(locale === 'en' ? 'en-GB' : 'sv-SE', { maximumFractionDigits: 2 }), [locale])
+  const numberLocale = locale === 'en' ? 'en-GB' : 'sv-SE'
+  const pct = useMemo(() => new Intl.NumberFormat(numberLocale, { maximumFractionDigits: 2 }), [numberLocale])
 
   const load = useCallback(async () => {
     try {
@@ -354,24 +364,60 @@ export function GroupMap() {
   }, [selected, view])
 
   const nodeByKey = useMemo(() => new Map((map?.nodes ?? []).map((n) => [n.key, n])), [map])
+  const edgeByKey = useMemo(() => new Map((map?.edges ?? []).map((e) => [e.key, e])), [map])
+  // The map draws a company's largest owners one by one and the rest on one card; the list shows every owner.
+  const mapView = useMemo(() => (map ? groupSmallOwners(map.nodes, map.edges) : null), [map])
+  const groupByKey = useMemo(() => new Map((mapView?.groups ?? []).map((g) => [g.key, g])), [mapView])
+  const groupByEdgeKey = useMemo(() => new Map((mapView?.groups ?? []).map((g) => [groupEdgeKey(g), g])), [mapView])
+  /** A share in words. With no figure the list and the details say it is not stated; a line on the map just says owner. */
+  const shareLabel = useCallback((e: Pick<GroupMapEdge, 'capital_pct' | 'shares' | 'band'>, unknown?: string): string => {
+    if (e.capital_pct !== null) return t('pct', { value: pct.format(e.capital_pct) })
+    if (e.shares !== null) return t('shares', { count: e.shares })
+    if (e.band) return bandShort(e.band, t)
+    return unknown ?? t('share_not_stated')
+  }, [pct, t])
+  /** A share on a line of the map: short, so it fits beside the line; the details show it in full. */
+  const mapPct = useCallback((value: number) => t('pct', { value: new Intl.NumberFormat(numberLocale, mapShareDigits(value)).format(value) }), [numberLocale, t])
+  /** The share each line on the map carries, by the line's key; a grouped owners' line with no figure carries none. */
+  const mapLabels = useMemo(() => {
+    const out = new Map<string, string>()
+    for (const e of mapView?.edges ?? []) out.set(e.key, e.capital_pct !== null ? mapPct(e.capital_pct) : shareLabel(e, t('owner')))
+    for (const g of mapView?.groups ?? []) if (g.capital_pct !== null) out.set(groupEdgeKey(g), mapPct(g.capital_pct))
+    return out
+  }, [mapView, mapPct, shareLabel, t])
   const layout = useMemo(() => {
-    if (!map) return null
+    if (!mapView) return null
+    // Drawn widths (text-xs, a share with its padding), so the layout keeps shares and a group's name clear of each other and of the lines.
+    const labelWidth = (key: string) => Math.ceil((mapLabels.get(key)?.length ?? 0) * 6.5) + 8
     return layoutGroupMap(
-      map.nodes.map((n) => ({ key: n.key, name: n.name })),
-      map.edges.map((e) => ({ key: e.key, owner: e.owner, owned: e.owned, weight: e.capital_pct, majority: (e.capital_pct ?? 0) > 50 && nodeByKey.get(e.owner)?.kind === 'company' })),
+      [...mapView.nodes.map((n) => ({ key: n.key, name: n.name, groupNameWidth: Math.ceil(t('group_band', { name: n.name }).length * 6.5) })), ...mapView.groups.map((g) => ({ key: g.key, name: g.key }))],
+      [
+        ...mapView.edges.map((e) => ({ key: e.key, owner: e.owner, owned: e.owned, weight: e.capital_pct, shares: e.shares, majority: (e.capital_pct ?? 0) > 50 && nodeByKey.get(e.owner)?.kind === 'company', labelWidth: labelWidth(e.key) })),
+        ...mapView.groups.map((g) => ({ key: groupEdgeKey(g), owner: g.key, owned: g.owned, weight: g.capital_pct, majority: false, labelWidth: labelWidth(groupEdgeKey(g)) })),
+      ],
     )
-  }, [map, nodeByKey])
+  }, [mapView, nodeByKey, mapLabels, t])
 
   // What a selection touches stays lit; the rest of the map steps back.
   const lit = useMemo(() => {
     if (!map || !selected) return null
+    if (selected.kind === 'group') {
+      const g = groupByKey.get(selected.key)
+      return { nodes: new Set(g ? [g.key, g.owned] : []), edges: new Set(g ? [groupEdgeKey(g)] : []) }
+    }
     if (selected.kind === 'edge') {
-      const e = map.edges.find((x) => x.key === selected.key)
-      return { nodes: new Set(e ? [e.owner, e.owned] : []), edges: new Set([selected.key]) }
+      const e = edgeByKey.get(selected.key)
+      const g = groupByEdgeKey.get(selected.key)
+      return { nodes: new Set(e ? [e.owner, e.owned] : g ? [g.key, g.owned] : []), edges: new Set([selected.key]) }
     }
     const touching = map.edges.filter((e) => e.owner === selected.key || e.owned === selected.key)
-    return { nodes: new Set([selected.key, ...touching.flatMap((e) => [e.owner, e.owned])]), edges: new Set(touching.map((e) => e.key)) }
-  }, [map, selected])
+    // A company's grouped owners light their card; an owner on that card lights it too.
+    const groups = (mapView?.groups ?? []).filter((g) => g.owned === selected.key || g.owners.includes(selected.key))
+    return {
+      nodes: new Set([selected.key, ...touching.flatMap((e) => [e.owner, e.owned]), ...groups.flatMap((g) => [g.key, g.owned])]),
+      edges: new Set([...touching.map((e) => e.key), ...groups.map(groupEdgeKey)]),
+    }
+  }, [map, mapView, selected, edgeByKey, groupByKey, groupByEdgeKey])
 
   // Everything the selection lights moves into view, so the panel never covers a card it talks about.
   const reveal = useMemo<Rect | null>(() => {
@@ -383,22 +429,14 @@ export function GroupMap() {
     return { x, y, w: Math.max(...ps.map((p) => p.x + CARD_W)) - x, h: Math.max(...ps.map((p) => p.y + CARD_H)) - y }
   }, [layout, lit])
 
-  const shareLabel = useCallback((e: Pick<GroupMapEdge, 'capital_pct' | 'shares' | 'band'>): string => {
-    if (e.capital_pct !== null) return t('pct', { value: pct.format(e.capital_pct) })
-    if (e.shares !== null) return t('shares', { count: e.shares })
-    if (e.band) return bandShort(e.band, t)
-    return t('owner')
-  }, [pct, t])
+  /** The list reads by owner: each owner's holdings together, the largest share first. */
+  const nameOf = (key: string) => nodeByKey.get(key)?.name ?? ''
+  const byOwner = (a: GroupMapEdge, b: GroupMapEdge) =>
+    nameOf(a.owner).localeCompare(nameOf(b.owner), numberLocale, { numeric: true }) || (b.capital_pct ?? -1) - (a.capital_pct ?? -1) || nameOf(a.owned).localeCompare(nameOf(b.owned), numberLocale, { numeric: true })
 
-  const outside = useMemo(() => {
-    if (!map) return []
-    const linked = new Set(map.edges.flatMap((e) => {
-      const a = nodeByKey.get(e.owner)
-      const b = nodeByKey.get(e.owned)
-      return [a?.company_id ? e.owned : null, b?.company_id ? e.owner : null]
-    }).filter((k): k is string => Boolean(k)))
-    return map.nodes.filter((n) => n.kind === 'company' && !n.company_id && n.org_number && linked.has(n.key))
-  }, [map, nodeByKey])
+  // Only the group's own companies are offered: an investor's company with a small stake is not the reader's to add.
+  const outside = useMemo(() => (map ? companiesToAdd(map.nodes, map.edges) : []), [map])
+  const addable = useMemo(() => new Set(outside.map((n) => n.key)), [outside])
 
   const nodeMeta = (n: GroupMapNode): string => {
     if (n.kind === 'person') return t('person')
@@ -435,7 +473,8 @@ export function GroupMap() {
   }
 
   const selectedNode = selected?.kind === 'node' ? nodeByKey.get(selected.key) ?? null : null
-  const selectedEdge = selected?.kind === 'edge' ? map?.edges.find((e) => e.key === selected.key) ?? null : null
+  const selectedEdge = selected?.kind === 'edge' ? edgeByKey.get(selected.key) ?? null : null
+  const selectedGroup = selected?.kind === 'group' ? groupByKey.get(selected.key) ?? null : null
 
   // One set of details, shown in the floating panel on the map and in the drawer over the list.
   const nodeHead = (n: GroupMapNode, title: boolean) => (
@@ -450,6 +489,41 @@ export function GroupMap() {
     </div>
   )
 
+  /** One link in the details: the card at its other end, where the share comes from, and the share. */
+  const linkRow = (e: GroupMapEdge, otherKey: string): ReactNode => {
+    const other = nodeByKey.get(otherKey)
+    if (!other) return null
+    const main = e.sources[0]
+    return (
+      <button
+        key={e.key}
+        type="button"
+        onClick={() => setSelected({ kind: 'node', key: other.key })}
+        className="-mx-2 flex w-[calc(100%+1rem)] items-center gap-2.5 rounded-md px-2 py-1.5 text-left hover:bg-secondary/60"
+      >
+        <NodeTile node={other} />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-sm text-strong" data-ph-mask="">{other.name}</span>
+          {main && <span className="block truncate text-xs text-muted-foreground">{sourceShort(main)}</span>}
+        </span>
+        <span className={cn('date-figures text-sm', e.public_only ? 'text-muted-foreground' : 'font-medium text-strong')}>{shareLabel(e)}</span>
+      </button>
+    )
+  }
+
+  const groupTitle = (g: OwnersGroup): string => t('owners_group_title', { company: nodeByKey.get(g.owned)?.name ?? '' })
+  const groupBody = (g: OwnersGroup) => (
+    <section className="space-y-1">
+      {g.edges.map((key, i) => {
+        const e = edgeByKey.get(key)
+        return e ? linkRow(e, g.owners[i]!) : null
+      })}
+    </section>
+  )
+  const groupSub = (g: OwnersGroup): string => g.capital_pct !== null
+    ? t('owners_group_sub', { count: g.owners.length, share: t('pct', { value: pct.format(g.capital_pct) }) })
+    : t('owners_group_count', { count: g.owners.length })
+
   const nodeBody = (n: GroupMapNode) => (
     <>
       {(['owned_by', 'owns'] as const).map((side) => {
@@ -458,26 +532,7 @@ export function GroupMap() {
         return (
           <section key={side} className="space-y-1">
             <h3 className={H2_CLASS}>{t(side)}</h3>
-            {rows.map((e) => {
-              const other = nodeByKey.get(side === 'owned_by' ? e.owner : e.owned)
-              if (!other) return null
-              const main = e.sources[0]
-              return (
-                <button
-                  key={e.key}
-                  type="button"
-                  onClick={() => setSelected({ kind: 'node', key: other.key })}
-                  className="-mx-2 flex w-[calc(100%+1rem)] items-center gap-2.5 rounded-md px-2 py-1.5 text-left hover:bg-secondary/60"
-                >
-                  <NodeTile node={other} />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-sm text-strong" data-ph-mask="">{other.name}</span>
-                    {main && <span className="block truncate text-xs text-muted-foreground">{sourceShort(main)}</span>}
-                  </span>
-                  <span className={cn('date-figures text-sm', e.public_only ? 'text-muted-foreground' : 'font-medium text-strong')}>{shareLabel(e)}</span>
-                </button>
-              )
-            })}
+            {rows.map((e) => linkRow(e, side === 'owned_by' ? e.owner : e.owned))}
           </section>
         )
       })}
@@ -489,7 +544,7 @@ export function GroupMap() {
     if (n.company_id) {
       return n.active ? null : <Button onClick={() => void performCompanySwitch(n.company_id!, { destination: '/bolaget/koncern' })}>{t('open_company')}</Button>
     }
-    return n.org_number ? (
+    return n.org_number && addable.has(n.key) ? (
       <Button asChild>
         <a href={n.pick ? `/onboarding?pick=${encodeURIComponent(n.pick)}` : ADD_COMPANY_HREF}>{t('add_to_accounted')}</a>
       </Button>
@@ -595,17 +650,37 @@ export function GroupMap() {
                   <Inspector head={<p className="text-base font-medium text-strong" data-ph-mask="">{edgeTitle(selectedEdge)}</p>} footer={null} closeLabel={t('close')} onClose={() => setSelected(null)}>
                     {edgeBody(selectedEdge)}
                   </Inspector>
+                ) : selectedGroup ? (
+                  <Inspector
+                    head={
+                      <div className="min-w-0">
+                        <p className="truncate text-base font-medium text-strong" data-ph-mask="">{groupTitle(selectedGroup)}</p>
+                        <p className="date-figures truncate text-xs text-muted-foreground">{groupSub(selectedGroup)}</p>
+                      </div>
+                    }
+                    footer={null}
+                    closeLabel={t('close')}
+                    onClose={() => setSelected(null)}
+                  >
+                    {groupBody(selectedGroup)}
+                  </Inspector>
                 ) : null
               }
             >
               <div className="relative stagger-enter" style={{ width: layout.width, height: layout.height }}>
                 {layout.bands.map((b) => (
                   <div key={`band-${b.key}`} className="absolute rounded-xl bg-secondary/50" style={{ left: b.x, top: b.y, width: b.w, height: b.h }}>
-                    <span className="absolute left-4 top-2.5 whitespace-nowrap text-xs font-medium text-foreground/80" data-ph-mask="">
-                      {t('group_band', { name: b.name })}
-                    </span>
+                    {/* A card inside the outline that is not in the group stands on the page's own background. */}
+                    {b.holes.map((h) => (
+                      <div key={`${h.x}:${h.y}`} className="absolute rounded-xl bg-background" style={{ left: h.x, top: h.y, width: h.w, height: h.h }} />
+                    ))}
                   </div>
                 ))}
+                {layout.loose && (
+                  <span className="absolute -translate-y-1/2 whitespace-nowrap text-xs text-muted-foreground" style={{ left: layout.loose.x, top: layout.loose.y }}>
+                    {t('loose_caption')}
+                  </span>
+                )}
                 <svg className="pointer-events-none absolute inset-0 text-foreground" width={layout.width} height={layout.height} aria-hidden="true">
                   {[...layout.edges]
                     .sort((a, b) => Number(lit?.edges.has(a.key) ?? false) - Number(lit?.edges.has(b.key) ?? false))
@@ -625,7 +700,45 @@ export function GroupMap() {
                       )
                     })}
                 </svg>
+                {/* A group's name over the lines, on the outline's colour: a line that leaves the group across it passes behind it. */}
+                {layout.bands.map((b) => (
+                  <span
+                    key={`band-name-${b.key}`}
+                    className={cn('absolute -translate-y-1/2 truncate whitespace-nowrap rounded-md px-1 text-xs font-medium text-foreground/80', ON_BAND_BG)}
+                    style={{ left: b.x + b.nameX - 4, top: b.y + b.h - 18, maxWidth: b.nameW + 8 }}
+                    title={t('group_band', { name: b.name })}
+                    data-ph-mask=""
+                  >
+                    {t('group_band', { name: b.name })}
+                  </span>
+                ))}
                 {layout.nodes.map((p) => {
+                  const group = groupByKey.get(p.key)
+                  if (group) {
+                    const isSelected = selected?.kind === 'group' && selected.key === group.key
+                    return (
+                      <button
+                        key={group.key}
+                        type="button"
+                        onClick={() => setSelected(isSelected ? null : { kind: 'group', key: group.key })}
+                        aria-pressed={isSelected}
+                        className={cn(
+                          'absolute flex items-center gap-2.5 rounded-lg bg-control px-3 text-left shadow-raised transition-[opacity,box-shadow,background-color] duration-150 ease-out hover:shadow-raised-hover',
+                          isSelected && 'ring-2 ring-strong/70',
+                          lit && !lit.nodes.has(group.key) && 'opacity-40',
+                        )}
+                        style={{ left: p.x, top: p.y, width: CARD_W, height: CARD_H }}
+                      >
+                        <span aria-hidden="true" className="flex h-5 min-w-5 flex-none items-center justify-center rounded-full bg-secondary px-1 text-[11px] font-semibold leading-none text-strong">
+                          +{group.owners.length}
+                        </span>
+                        <span className="min-w-0">
+                          <span className="block truncate text-sm font-medium text-strong">{t('owners_group_name')}</span>
+                          <span className="date-figures block truncate text-xs text-muted-foreground">{groupSub(group)}</span>
+                        </span>
+                      </button>
+                    )
+                  }
                   const n = nodeByKey.get(p.key)!
                   const isSelected = selected?.kind === 'node' && selected.key === n.key
                   const ghost = n.kind === 'company' && !n.company_id
@@ -653,24 +766,31 @@ export function GroupMap() {
                   )
                 })}
                 {layout.edges.map((pe) => {
-                  const e = map.edges.find((x) => x.key === pe.key)!
-                  const isSelected = selected?.kind === 'edge' && selected.key === e.key
+                  const group = groupByEdgeKey.get(pe.key)
+                  const e = group ? null : edgeByKey.get(pe.key)
+                  if (!group && !e) return null
+                  const text = mapLabels.get(pe.key)
+                  if (!text) return null
+                  const isSelected = group ? selected?.kind === 'group' && selected.key === group.key : selected?.kind === 'edge' && selected.key === e!.key
+                  const onBand = layout.bands.some((b) => pe.label.x > b.x && pe.label.x < b.x + b.w && pe.label.y > b.y && pe.label.y < b.y + b.h)
                   return (
                     <button
                       key={`share-${pe.key}`}
                       type="button"
-                      onClick={() => setSelected(isSelected ? null : { kind: 'edge', key: e.key })}
+                      onClick={() => setSelected(isSelected ? null : group ? { kind: 'group', key: group.key } : { kind: 'edge', key: e!.key })}
                       aria-pressed={isSelected}
                       className={cn(
-                        'date-figures absolute -translate-y-1/2 rounded-md px-1 text-xs font-medium transition-opacity duration-150 ease-out hover:bg-secondary/60',
-                        e.public_only ? 'text-muted-foreground' : 'text-strong',
+                        // A background, so a line that passes behind never runs through the figure.
+                        'date-figures absolute -translate-y-1/2 whitespace-nowrap rounded-md px-1 text-xs font-medium transition-opacity duration-150 ease-out hover:bg-secondary/60',
+                        onBand ? ON_BAND_BG : 'bg-background',
+                        (group ? group.public_only : e!.public_only) ? 'text-muted-foreground' : 'text-strong',
                         isSelected && 'bg-secondary text-strong',
-                        lit && !lit.edges.has(e.key) && 'opacity-40',
+                        lit && !lit.edges.has(pe.key) && 'opacity-40',
                       )}
                       style={{ left: pe.label.x + 3, top: pe.label.y }}
-                      aria-label={edgeTitle(e)}
+                      aria-label={group ? groupTitle(group) : edgeTitle(e!)}
                     >
-                      {shareLabel(e)}
+                      {text}
                     </button>
                   )
                 })}
@@ -688,7 +808,7 @@ export function GroupMap() {
                   </tr>
                 </thead>
                 <tbody>
-                  {map.edges.map((e) => (
+                  {[...map.edges].sort(byOwner).map((e) => (
                     <tr key={e.key} className="cursor-pointer hover:bg-secondary/35" onClick={() => setSelected({ kind: 'edge', key: e.key })}>
                       <td className={TD_CLASS} data-ph-mask="">{nodeByKey.get(e.owner)?.name}</td>
                       <td className={TD_CLASS} data-ph-mask="">{nodeByKey.get(e.owned)?.name}</td>

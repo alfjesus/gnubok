@@ -904,6 +904,16 @@ const BOOKKEEPING: Record<string, StructuredErrorEntry> = {
         'Register the payment through the invoice payment or bank match flow, which clears 1510 / 2440 for a carried invoice.',
     },
   },
+  // The button on Bokslut > Kontroll asked for a cut-off that cannot be
+  // prepared as the books stand (not ended, not the cash method, already
+  // posted, nothing to carry, an invoice the cut-off cannot read): the
+  // sentence written where it is refused names why, in both languages.
+  KONTANTMETOD_CUTOFF_REFUSED: {
+    httpStatus: 409,
+    message_sv: 'Kontantmetodens bokslutsavgränsning kan inte förberedas som bokföringen ser ut nu.',
+    message_en: 'The cash method year-end cut-off cannot be prepared as the books stand.',
+    thrown_message_sv: true,
+  },
   // Pre-flight of the cut-off (lib/vat/kontantmetod-cutoff-preflight.ts), at
   // staging and again at approval, before any write.
   KONTANTMETOD_CUTOFF_PERIOD_LOCKED: {
@@ -1174,7 +1184,7 @@ const BOOKKEEPING: Record<string, StructuredErrorEntry> = {
     httpStatus: 400,
     message_sv:
       'Det finns ingen räkenskapsperiod som täcker det valda datumet. Skapa eller öppna räkenskapsåret först.',
-    message_en: 'No fiscal period covers the selected date.',
+    message_en: 'No fiscal period covers the selected date. Create or open the fiscal year first.',
     remediation: {
       description: 'Create or open the fiscal year that covers the date before retrying.',
       resource: 'Accounted://period/active',
@@ -1377,6 +1387,27 @@ const TRANSACTIONS: Record<string, StructuredErrorEntry> = {
       'Mallens moms är okänd: tidigare bokningar hade moms som inte är 25, 12 eller 6 procent av beloppet. Bokför på kontot med momsen som underlaget anger.',
     message_en:
       "The learned template's VAT is unknown: earlier bookings carried VAT that is not 25, 12 or 6 % of the amount. Book on its account (account_override with a category) with vat_treatment and the document's vat_amount instead of counterparty_template_id.",
+  },
+  TX_CATEGORIZE_REPRESENTATION_NOT_APPLICABLE: {
+    httpStatus: 400,
+    message_sv:
+      'Antalet deltagare gäller bara ett köp i kronor med ett läst svenskt kvitto, bokfört på ett representationskonto med svensk moms. Utländsk moms dras aldrig av: en nota från utlandet bokförs utan antalet deltagare, med momsbehandlingen undantagen (exempt).',
+    message_en:
+      'representation_participants applies only to a purchase in kronor with a Swedish receipt read, booked on a representation account with Swedish VAT. Foreign VAT is never deductible: book a bill from abroad without representation_participants, with vat_treatment "exempt".',
+  },
+  TX_CATEGORIZE_REPRESENTATION_RATE_UNSUPPORTED: {
+    httpStatus: 400,
+    message_sv:
+      'Kvittot visar en momssats som inte är svensk (25, 12 eller 6 %). Utländsk moms dras aldrig av: kontrollera kvittot, och bokför en nota från utlandet utan antalet deltagare, med momsbehandlingen undantagen (exempt).',
+    message_en:
+      'The receipt shows a rate that is not Swedish (25, 12 or 6 %). Foreign VAT is never deductible: check the receipt, and book a bill from abroad without representation_participants, with vat_treatment "exempt".',
+  },
+  TX_CATEGORIZE_REPRESENTATION_VAT_ABOVE_CAP: {
+    httpStatus: 400,
+    message_sv:
+      'Momsen är högre än det som får dras av för representationen med det antalet deltagare (ML 13 kap 24-25 §§). Bokför utan eget momsbelopp så bokförs den avdragsgilla delen.',
+    message_en:
+      'The VAT is more than the representation deduction allows for that number of participants (ML 13 kap 24-25 §§). Book without vat_amount to book the deductible part.',
   },
   TRANSACTION_TITLE_LOCKED: {
     httpStatus: 409,
@@ -7574,6 +7605,17 @@ const DOCUMENT: Record<string, StructuredErrorEntry> = {
         'A supplier invoice (supplier_invoices.document_id) holds this document, and it stays as long as the supplier invoice does. A supplier invoice registered by mistake and not yet booked or paid can be deleted first (DELETE /api/v1/companies/{companyId}/supplier-invoices/{id}); a booked one is credited instead, and its underlag is kept.',
     },
   },
+  DOC_DELETE_EXPENSE_REPORT_RECEIPT: {
+    httpStatus: 409,
+    message_sv:
+      'Underlaget är kvittot till ett utlägg som en anställd har skickat in och som väntar på beslut. Godkänn eller avslå det under Utlägg först.',
+    message_en:
+      'The document is the receipt of an expense an employee sent in that is waiting for a decision. Approve or reject it under Utlägg first.',
+    remediation: {
+      description:
+        "An employee's expense report (employee_expense_reports.document_id) holds this document while the report waits for a decision or is being approved. Approving the report makes the document the underlag of the expense claim; a rejected or withdrawn report lets it go.",
+    },
+  },
   DOC_DELETE_EXPENSE_CLAIM_UNDERLAG: {
     httpStatus: 409,
     message_sv:
@@ -9275,7 +9317,7 @@ const SALARY: Record<string, StructuredErrorEntry> = {
     message_en: 'The file gives more rows than can be read in at once. Split it by month.',
     remediation: {
       description:
-        'details.rows and details.max_rows (pay inputs), or details.register_calls and details.max_register_calls (absence ranges and worked-day chunks). Export a shorter period.',
+        'details.rows and details.max_rows (pay inputs), or details.register_calls and details.max_register_calls (absence ranges, worked-day chunks and new pay types). Export a shorter period.',
     },
     retryable: false,
   },
@@ -9597,6 +9639,13 @@ const SALARY: Record<string, StructuredErrorEntry> = {
     message_sv: 'Inbjudan gäller en annan e-postadress. Logga in med adressen inbjudan skickades till.',
     message_en: 'The invitation is for another email address. Sign in with the address it was sent to.',
   },
+  // The account holds a BankID identity, and neither its personnummer nor
+  // its email is the invited employee's (lib/salary/employee-login-proof.ts).
+  EMPLOYEE_LOGIN_WRONG_PERSON: {
+    httpStatus: 403,
+    message_sv: 'Inbjudan matchar varken ditt BankID eller din e-postadress.',
+    message_en: 'The invitation matches neither your BankID nor your email address.',
+  },
   EMPLOYEE_LOGIN_USER_TAKEN: {
     httpStatus: 409,
     message_sv: 'Ditt konto är redan kopplat till en annan anställd i företaget.',
@@ -9810,6 +9859,82 @@ const SALARY: Record<string, StructuredErrorEntry> = {
       'Dagen i rapporten ligger utanför anställningen, före startdatumet eller efter slutdatumet. Avslå rapporten, eller ändra anställningens datum först.',
     message_en:
       'The day in the report is outside the employment, before its start date or after its end date. Reject the report, or change the employment dates first.',
+  },
+  // An expense (utlägg) an employee reports through their own login
+  // (lib/expenses/employee-expense-reports.ts).
+  EMPLOYEE_EXPENSES_CLOSED: {
+    httpStatus: 409,
+    message_sv: 'Din arbetsgivare tar inte emot utlägg här just nu.',
+    message_en: 'Your employer does not take expenses here right now.',
+  },
+  EMPLOYEE_EXPENSE_REPORT_NOT_FOUND: {
+    httpStatus: 404,
+    message_sv: 'Utlägget finns inte.',
+    message_en: 'Expense not found.',
+  },
+  EMPLOYEE_EXPENSE_REPORT_IN_PROGRESS: {
+    httpStatus: 409,
+    message_sv: 'Utlägget godkänns just nu. Försök igen om en stund.',
+    message_en: 'The expense is being approved right now. Try again shortly.',
+  },
+  EMPLOYEE_EXPENSE_REPORT_DECIDED: {
+    httpStatus: 409,
+    message_sv: 'Utlägget är redan hanterat.',
+    message_en: 'The expense has already been handled.',
+  },
+  EMPLOYEE_EXPENSE_REPORT_OWN: {
+    httpStatus: 403,
+    message_sv: 'Du kan inte godkänna eller avslå ditt eget utlägg. Be någon annan i företaget, eller registrera utlägget direkt under Utlägg.',
+    message_en: 'You cannot approve or reject your own expense. Ask someone else in the company, or register the expense directly under Utlägg.',
+  },
+  EMPLOYEE_EXPENSE_REPORT_CLAIM_REGISTERED: {
+    httpStatus: 409,
+    message_sv: 'Utlägget är redan registrerat och bokfört, så det kan inte avslås. Godkänn det i stället.',
+    message_en: 'The expense is already registered and booked, so it cannot be rejected. Approve it instead.',
+  },
+  EMPLOYEE_EXPENSE_REPORT_BEING_APPROVED: {
+    httpStatus: 409,
+    message_sv: 'Utlägget håller på att godkännas och kan inte avslås just nu. Försök igen om ett par minuter.',
+    message_en: 'The expense is being approved and cannot be rejected right now. Try again in a couple of minutes.',
+  },
+  EMPLOYEE_EXPENSE_REPORT_WITHDRAW_WHILE_APPROVING: {
+    httpStatus: 409,
+    message_sv: 'Utlägget håller på att godkännas och kan inte återkallas just nu.',
+    message_en: 'The expense is being approved and cannot be withdrawn right now.',
+  },
+  EMPLOYEE_EXPENSE_REPORT_RECEIPT_BOOKED: {
+    httpStatus: 409,
+    message_sv:
+      'Kvittot är redan underlag till en bokförd verifikation, så utlägget kan inte godkännas. Avslå utlägget, eller rätta den andra verifikationen först.',
+    message_en:
+      'The receipt is already the underlag of a posted verifikat, so the expense cannot be approved. Reject the expense, or correct the other verifikat first.',
+  },
+  // The same file is the receipt of an open report of the same login, said
+  // to be for something else (lib/expenses/employee-expense-reports.ts).
+  EMPLOYEE_EXPENSE_REPORT_RECEIPT_ALREADY_SENT: {
+    httpStatus: 409,
+    message_sv: 'Du har redan skickat in det här kvittot. Återkalla det utlägget först om något ska ändras.',
+    message_en: 'You have already sent in this receipt. Withdraw that expense first if something should change.',
+  },
+  EMPLOYEE_EXPENSE_REPORTS_TOO_MANY_OPEN: {
+    httpStatus: 409,
+    message_sv: 'Du har för många utlägg som väntar på beslut. Vänta tills din arbetsgivare har hanterat några av dem.',
+    message_en: 'You have too many expenses waiting for a decision. Wait until your employer has handled some of them.',
+  },
+  EMPLOYEE_EXPENSE_REPORT_NOT_REGISTERED: {
+    httpStatus: 409,
+    message_sv: 'Utlägget är inte registrerat än. Godkänn det igen.',
+    message_en: 'The expense is not registered yet. Approve it again.',
+  },
+  EMPLOYEE_EXPENSE_REPORT_RECEIPT_MISSING: {
+    httpStatus: 409,
+    message_sv: 'Kvittot till utlägget finns inte kvar, så det kan inte godkännas. Avslå det och be den anställda skicka in det igen.',
+    message_en: 'The receipt of the expense is gone, so it cannot be approved. Reject it and ask the employee to send it in again.',
+  },
+  EMPLOYEE_EXPENSE_REPORT_APPROVAL_TIMED_OUT: {
+    httpStatus: 503,
+    message_sv: 'Godkännandet tog för lång tid och avbröts innan utlägget registrerades. Försök igen om ett par minuter.',
+    message_en: 'The approval took too long and was stopped before the expense was registered. Try again in a couple of minutes.',
   },
   EMPLOYEE_DUPLICATE_PERSONNUMMER: {
     httpStatus: 409,
@@ -14203,10 +14328,40 @@ const SPEND: Record<string, StructuredErrorEntry> = {
     message_sv: 'Utgiften behöver granskas innan den bokförs. Läs skälen och bekräfta.',
     message_en: 'The expense needs a review before it is booked. Read the reasons and confirm.',
   },
+  SPEND_ITEM_REPRESENTATION_PARTICIPANTS_REQUIRED: {
+    httpStatus: 400,
+    message_sv: 'Ange hur många som åt vid representationen, värden och er egen personal inräknade: momsavdraget räknas per person och tillfälle.',
+    message_en: 'Enter how many people ate at the representation, the host and your own staff included: the VAT deduction is counted per person and occasion.',
+  },
+  SPEND_ITEM_REPRESENTATION_MEAL_UNCONFIRMED: {
+    httpStatus: 400,
+    message_sv: 'Bekräfta att det är en måltid vid representation, med gäster eller som personalfest: taket på 300 kr per person gäller bara måltider. Biljetter, lokalhyra, hotell eller en lunch bara för personalen bokför du som ett verifikat och kopplar till utgiften.',
+    message_en: 'Confirm that it is a meal at a representation, with guests or as a staff party: the 300 kr per person cap is for meals only. Book tickets, room hire, a hotel or a lunch for staff only as a journal entry and link it to the expense.',
+  },
+  SPEND_ITEM_REPRESENTATION_NAMES_REQUIRED: {
+    httpStatus: 400,
+    message_sv: 'Ange namn på alla som åt utöver deltagarna och kortinnehavaren: momsavdraget får bara räknas på personer som framgår av verifikatet.',
+    message_en: 'Enter the names of everyone who ate beyond the attendees and the card holder: the VAT deduction may only be counted on people the journal entry names.',
+  },
+  SPEND_ITEM_REPRESENTATION_OCCASION_UNCONFIRMED: {
+    httpStatus: 400,
+    message_sv: 'Samma person har fler representationskvitton samma dag eller dagen före eller efter, och taket räknas per tillfälle. Bekräfta att det här är ett eget tillfälle, eller bokför kvittona för samma måltid för hand, med avdraget räknat på hela måltiden, och koppla varje verifikat till sin utgift. Är ett av kvittona redan bokfört har det dragit av momsen för sig: vänd det verifikatet med storno först.',
+    message_en: 'The same person has more representation receipts that day or the day before or after, and the cap is counted per occasion. Confirm that this is an occasion of its own, or book the receipts of one meal by hand with the deduction counted on the whole meal, and link each journal entry to its expense. A receipt already booked deducted its VAT on its own: reverse that journal entry with a storno first.',
+  },
+  SPEND_ITEM_REPRESENTATION_NAMES_TOO_LONG: {
+    httpStatus: 409,
+    message_sv: 'Deltagarna och syftet får inte plats på verifikatet, som rymmer 2 000 tecken. Bokför utgiften som ett verifikat med deltagarlistan som bilaga och koppla verifikatet till utgiften.',
+    message_en: 'The participants and the purpose do not fit on the journal entry, which holds 2,000 characters. Book the expense as a journal entry with the list of participants attached, and link it to the expense.',
+  },
   SPEND_ITEM_REPRESENTATION_VAT: {
     httpStatus: 409,
-    message_sv: 'Representation med svensk moms bokförs inte från Kortköp än: momsavdraget är begränsat per person och tillfälle (ML 13 kap 24-25 §§). Bokför utgiften som ett verifikat och koppla verifikatet till utgiften, så blir kvittot dess underlag.',
-    message_en: 'Representation with Swedish VAT is not booked from card spend yet: the VAT deduction is capped per person and occasion (ML 13 kap 24-25 §§). Book the expense as a journal entry and link it to the expense, and its receipt becomes the entry\'s documentation.',
+    message_sv: 'Momsavdraget för den här representationen räknas inte ut i Kortköp: det görs bara för ett köp med svensk moms från en säljare i Sverige, inte för en återbetalning eller en rad med momskod men utan moms. Bokför utgiften som ett verifikat och koppla verifikatet till utgiften, så blir kvittot dess underlag.',
+    message_en: 'The VAT deduction for this representation is not computed in card spend: only a purchase with Swedish VAT from a seller in Sweden is, not a refund or a line coded with VAT that carries none. Book the expense as a journal entry and link it to the expense, and its receipt becomes the entry\'s documentation.',
+  },
+  SPEND_ITEM_REVERSE_CHARGE_NOT_REGISTERED: {
+    httpStatus: 409,
+    message_sv: 'Utgiften har omvänd moms och företaget är inte momsregistrerat, så det drar inte av någon ingående moms. Det fallet bokförs inte från Kortköp: bokför utgiften som ett verifikat och koppla verifikatet till utgiften.',
+    message_en: 'The expense has reverse-charge VAT and the company is not VAT registered, so it deducts no input VAT. Card spend does not book that case: book the expense as a journal entry and link it to the expense.',
   },
   SPEND_ITEM_REVERSE_CHARGE_HELD: {
     httpStatus: 409,
