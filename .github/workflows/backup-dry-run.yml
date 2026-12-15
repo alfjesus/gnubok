@@ -17,7 +17,9 @@ name: Backup dry run
 #   5. The Storage buckets `documents` and `sie-files` download completely.
 #
 # Secrets on the `production` environment (the migrations workflow's):
-# SUPABASE_ACCESS_TOKEN, SUPABASE_DB_PASSWORD.
+# SUPABASE_ACCESS_TOKEN, SUPABASE_DB_PASSWORD. Step 5 also needs Supabase
+# Storage S3 access keys (STORAGE_S3_KEY_ID, STORAGE_S3_SECRET); the migrations
+# token lacks project_admin_read, so `supabase link` fails with it.
 #
 # Run: gh workflow run backup-dry-run.yml -R alfjesus/gnubok
 
@@ -42,6 +44,8 @@ jobs:
       SUPABASE_PROJECT_REF: ajchkimbqszipdtsdvur
       SUPABASE_CLI: supabase@2.119.0
       PGBIN: /usr/lib/postgresql/17/bin
+      # The secrets context cannot be used in a step condition; only whether the keys exist.
+      HAS_STORAGE_S3: ${{ secrets.STORAGE_S3_KEY_ID != '' && secrets.STORAGE_S3_SECRET != '' }}
     steps:
       - name: Require the environment secrets
         env:
@@ -151,9 +155,9 @@ jobs:
           echo "  extension:        $(grep '^pg_restore: error:' "$RUNNER_TEMP/restore.err" | grep -c -i 'extension' || true)"
           echo "  permission/owner: $(grep '^pg_restore: error:' "$RUNNER_TEMP/restore.err" | grep -c -i -E 'permission|must be|owner' || true)"
           echo "  COPY/data:        $(grep -c -E 'COPY' "$RUNNER_TEMP/restore.err" || true)"
-          echo "Distinct DDL error shapes (no data lines, cut to 140 chars):"
+          echo "Distinct DDL errors (COPY and data lines excluded, cut to 140 chars):"
           grep '^pg_restore: error:' "$RUNNER_TEMP/restore.err" | grep -v -E 'COPY|CONTEXT|line [0-9]+' \
-            | sed -E 's/"[^"]*"/"..."/g' | cut -c1-140 | sort | uniq -c | sort -rn | head -12
+            | cut -c1-140 | sort | uniq -c | sort -rn | head -40
 
       - name: 4. Compare row counts of every public table
         run: |
@@ -161,7 +165,7 @@ jobs:
           export PGPASSWORD=throwaway
           SRC="$(cat "$RUNNER_TEMP/db-url")"
           T="postgresql://postgres@127.0.0.1:5433/postgres"
-          GEN="select format('select %L || ''|'' || count(*) from public.%I', table_name, table_name) from information_schema.tables where table_schema = 'public' and table_type = 'BASE TABLE' order by table_name"
+          GEN="select format('select %L || ''|'' || count(*) from public.%I;', table_name, table_name) from information_schema.tables where table_schema = 'public' and table_type = 'BASE TABLE' order by table_name"
           "$PGBIN/psql" -At -c "$GEN" "$SRC" > "$RUNNER_TEMP/count-queries.sql"
           "$PGBIN/psql" -At -f "$RUNNER_TEMP/count-queries.sql" "$SRC" > "$RUNNER_TEMP/src.counts"
           "$PGBIN/psql" -At -f "$RUNNER_TEMP/count-queries.sql" "$T" > "$RUNNER_TEMP/tgt.counts" 2> "$RUNNER_TEMP/count.err" || true
@@ -174,18 +178,20 @@ jobs:
           # production kept writing between the dump and this check.
           if [ "$nd" -gt 0 ]; then printf '%s\n' "$differ" | head -40; fi
 
-      - name: 5. Download the Storage buckets
+      - name: 5. Download the Storage buckets (S3 keys, skipped until set)
+        if: env.HAS_STORAGE_S3 == 'true'
         env:
-          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
-          SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.STORAGE_S3_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.STORAGE_S3_SECRET }}
+          AWS_DEFAULT_REGION: eu-central-1
         run: |
           set -euo pipefail
           umask 077
           SRC="$(cat "$RUNNER_TEMP/db-url")"
-          npx -y "$SUPABASE_CLI" link --project-ref "$SUPABASE_PROJECT_REF" --password "$SUPABASE_DB_PASSWORD" > /dev/null
+          EP="https://$SUPABASE_PROJECT_REF.supabase.co/storage/v1/s3"
           for bucket in documents sie-files; do
             mkdir -p "$RUNNER_TEMP/storage/$bucket"
-            npx -y "$SUPABASE_CLI" storage cp -r "ss:///$bucket" "$RUNNER_TEMP/storage/$bucket" --experimental > /dev/null
+            aws s3 sync "s3://$bucket" "$RUNNER_TEMP/storage/$bucket" --endpoint-url "$EP" --only-show-errors
             files=$(find "$RUNNER_TEMP/storage/$bucket" -type f | wc -l | tr -d ' ')
             bytes=$(find "$RUNNER_TEMP/storage/$bucket" -type f -printf '%s\n' | awk '{s+=$1} END {print s+0}')
             exp=$("$PGBIN/psql" -At -c "select count(*) || '|' || coalesce(sum((metadata->>'size')::bigint),0) from storage.objects where bucket_id = '$bucket'" "$SRC")
